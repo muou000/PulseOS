@@ -8,7 +8,7 @@ use kernel_log::*;
 use super::get_socket;
 use process::socket::SocketInner;
 
-use crate::impls::utils::{read_user_value, write_user_value};
+use crate::impls::utils::{read_user_value, write_user_bytes, write_user_value};
 
 #[derive(Copy, Clone, Default, Debug)]
 #[repr(C)]
@@ -115,6 +115,73 @@ fn write_int_sockopt(optval: usize, optlen: usize, value: i32) -> Result<(), Lin
     write_user_value(optval, &value)?;
     let length = core::mem::size_of::<i32>() as u32;
     write_user_value(optlen, &length)
+}
+
+fn socket_timeout_ticks(socket: &SocketInner, receive: bool) -> u64 {
+    match socket {
+        SocketInner::Tcp(socket) => {
+            if receive {
+                socket.rcv_timeout()
+            } else {
+                socket.snd_timeout()
+            }
+        }
+        SocketInner::Udp(socket) => {
+            if receive {
+                socket.rcv_timeout()
+            } else {
+                socket.snd_timeout()
+            }
+        }
+        SocketInner::Icmp(socket) => {
+            if receive {
+                socket.rcv_timeout()
+            } else {
+                socket.snd_timeout()
+            }
+        }
+        SocketInner::Local(_) | SocketInner::Packet(_) | SocketInner::Netlink(_) => 0,
+    }
+}
+
+fn timeout_timeval(socket: &SocketInner, receive: bool) -> TimeVal {
+    let nanos = hal::time::ticks_to_nanos(socket_timeout_ticks(socket, receive));
+    TimeVal {
+        tv_sec: (nanos / 1_000_000_000) as i64,
+        tv_usec: ((nanos % 1_000_000_000) / 1_000) as i64,
+    }
+}
+
+fn write_timeval_sockopt(optval: usize, optlen: usize, value: &TimeVal) -> Result<(), LinuxError> {
+    let requested: u32 = read_user_value(optlen)?;
+    let mut bytes = [0u8; core::mem::size_of::<TimeVal>()];
+    bytes[..8].copy_from_slice(&value.tv_sec.to_ne_bytes());
+    bytes[8..].copy_from_slice(&value.tv_usec.to_ne_bytes());
+    let copied = core::cmp::min(requested as usize, bytes.len());
+    if copied != 0 {
+        write_user_bytes(optval, &bytes[..copied])?;
+    }
+    let returned = copied as u32;
+    write_user_value(optlen, &returned)
+}
+
+fn read_timeout_timeval(optval: usize, optlen: usize) -> Result<u64, LinuxError> {
+    if optlen < core::mem::size_of::<TimeVal>() {
+        return Err(LinuxError::EINVAL);
+    }
+    let value: TimeVal = read_user_value(optval)?;
+    if value.tv_usec < 0 || value.tv_usec >= 1_000_000 {
+        return Err(LinuxError::EDOM);
+    }
+    if value.tv_sec < 0 {
+        return Ok(0);
+    }
+    let seconds = u64::try_from(value.tv_sec).map_err(|_| LinuxError::EINVAL)?;
+    let nanos = seconds
+        .checked_mul(1_000_000_000)
+        .and_then(|nanos| nanos.checked_add((value.tv_usec as u64) * 1_000))
+        .ok_or(LinuxError::EINVAL)?;
+    Ok(hal::time::nanos_to_ticks(nanos))
 }
 
 pub fn sys_getsockopt(
@@ -242,20 +309,9 @@ pub fn sys_getsockopt(
             }
             20 | 21 => {
                 // SO_RCVTIMEO, SO_SNDTIMEO
-                let val = TimeVal { tv_sec: 0, tv_usec: 0 };
-                if let Err(e) = write_user_value(optval, &val) {
+                let val = timeout_timeval(&socket.inner, optname == 20);
+                if let Err(e) = write_timeval_sockopt(optval, optlen, &val) {
                     return -(e.code() as isize);
-                }
-                let mut len: u32 = match read_user_value(optlen) {
-                    Ok(l) => l,
-                    Err(e) => return -(e.code() as isize),
-                };
-                let expected_len = core::mem::size_of::<TimeVal>() as u32;
-                if len >= expected_len {
-                    len = expected_len;
-                    if let Err(e) = write_user_value(optlen, &len) {
-                        return -(e.code() as isize);
-                    }
                 }
                 return 0;
             }
@@ -371,53 +427,6 @@ pub fn sys_getsockopt(
                 len = to_copy as u32;
                 if let Err(e) = write_user_value(optlen, &len) {
                     return -(e.code() as isize);
-                }
-                return 0;
-            }
-            20 | 21 => {
-                // SO_RCVTIMEO, SO_SNDTIMEO
-                let ticks = match &socket.inner {
-                    SocketInner::Tcp(s) => {
-                        if optname == 20 {
-                            s.rcv_timeout()
-                        } else {
-                            s.snd_timeout()
-                        }
-                    }
-                    SocketInner::Udp(s) => {
-                        if optname == 20 {
-                            s.rcv_timeout()
-                        } else {
-                            s.snd_timeout()
-                        }
-                    }
-                    SocketInner::Icmp(s) => {
-                        if optname == 20 {
-                            s.rcv_timeout()
-                        } else {
-                            s.snd_timeout()
-                        }
-                    }
-                    _ => 0,
-                };
-                let nanos = hal::time::ticks_to_nanos(ticks);
-                let tv = TimeVal {
-                    tv_sec: (nanos / 1_000_000_000) as i64,
-                    tv_usec: ((nanos % 1_000_000_000) / 1_000) as i64,
-                };
-                if let Err(e) = write_user_value(optval, &tv) {
-                    return -(e.code() as isize);
-                }
-                let mut len: u32 = match read_user_value(optlen) {
-                    Ok(l) => l,
-                    Err(e) => return -(e.code() as isize),
-                };
-                let required_len = core::mem::size_of::<TimeVal>() as u32;
-                if len >= required_len {
-                    len = required_len;
-                    if let Err(e) = write_user_value(optlen, &len) {
-                        return -(e.code() as isize);
-                    }
                 }
                 return 0;
             }
@@ -589,15 +598,10 @@ pub fn sys_setsockopt(
             }
             20 | 21 => {
                 // SO_RCVTIMEO, SO_SNDTIMEO
-                if optlen < core::mem::size_of::<TimeVal>() {
-                    return -(LinuxError::EINVAL.code() as isize);
-                }
-                let tv: TimeVal = match read_user_value(optval) {
-                    Ok(v) => v,
+                let ticks = match read_timeout_timeval(optval, optlen) {
+                    Ok(ticks) => ticks,
                     Err(e) => return -(e.code() as isize),
                 };
-                let nanos = tv.tv_sec as u64 * 1_000_000_000 + tv.tv_usec as u64 * 1_000;
-                let ticks = hal::time::nanos_to_ticks(nanos);
                 match &socket.inner {
                     SocketInner::Tcp(s) => {
                         if optname == 20 {
