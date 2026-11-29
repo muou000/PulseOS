@@ -1,7 +1,6 @@
 //! Socket option syscalls.
 //!
-//! Exposes getsockopt/setsockopt support for SO_REUSEADDR, TCP_NODELAY,
-//! and stub success returns for other standard socket configuration options.
+//! Exposes getsockopt/setsockopt support for standard socket configuration options.
 
 use core::sync::atomic::Ordering;
 use axerrno::LinuxError;
@@ -65,6 +64,57 @@ pulse_user_abi::impl_user_abi_struct! {
         tp_sizeof_priv: u32,
         tp_feature_req_word: u32,
     }
+}
+
+fn socket_buffer_capacity(socket: &SocketInner, receive: bool) -> Result<usize, LinuxError> {
+    match socket {
+        SocketInner::Tcp(socket) => Ok(if receive {
+            socket.recv_buffer_capacity()
+        } else {
+            socket.send_buffer_capacity()
+        }),
+        SocketInner::Udp(socket) => Ok(if receive {
+            socket.recv_buffer_capacity()
+        } else {
+            socket.send_buffer_capacity()
+        }),
+        _ => Err(LinuxError::EOPNOTSUPP),
+    }
+}
+
+fn set_socket_buffer_capacity(
+    socket: &SocketInner,
+    receive: bool,
+    capacity: usize,
+) -> Result<(), LinuxError> {
+    let result = match socket {
+        SocketInner::Tcp(socket) => {
+            if receive {
+                socket.set_recv_buffer_capacity(capacity)
+            } else {
+                socket.set_send_buffer_capacity(capacity)
+            }
+        }
+        SocketInner::Udp(socket) => {
+            if receive {
+                socket.set_recv_buffer_capacity(capacity)
+            } else {
+                socket.set_send_buffer_capacity(capacity)
+            }
+        }
+        _ => return Err(LinuxError::EOPNOTSUPP),
+    };
+    result.map_err(|error| LinuxError::from(error.canonicalize()))
+}
+
+fn write_int_sockopt(optval: usize, optlen: usize, value: i32) -> Result<(), LinuxError> {
+    let length: u32 = read_user_value(optlen)?;
+    if length < core::mem::size_of::<i32>() as u32 {
+        return Err(LinuxError::EINVAL);
+    }
+    write_user_value(optval, &value)?;
+    let length = core::mem::size_of::<i32>() as u32;
+    write_user_value(optlen, &length)
 }
 
 pub fn sys_getsockopt(
@@ -134,25 +184,22 @@ pub fn sys_getsockopt(
                 return 0;
             }
             7 | 8 => {
-                // SO_SNDBUF, SO_RCVBUF
-                let val: i32 = 65536; // Sensible default buffer size
-                if let Err(e) = write_user_value(optval, &val) {
-                    return -(e.code() as isize);
-                }
-                let mut len: u32 = match read_user_value(optlen) {
-                    Ok(l) => l,
-                    Err(e) => return -(e.code() as isize),
+                // SO_SNDBUF, SO_RCVBUF. Return the current queue capacity.
+                let receive = optname == 8;
+                let value = match socket_buffer_capacity(&socket.inner, receive)
+                    .and_then(|capacity| i32::try_from(capacity).map_err(|_| LinuxError::EINVAL))
+                {
+                    Ok(value) => value,
+                    Err(error) => return -(error.code() as isize),
                 };
-                if len >= 4 {
-                    len = 4;
-                    if let Err(e) = write_user_value(optlen, &len) {
-                        return -(e.code() as isize);
-                    }
+                if let Err(error) = write_int_sockopt(optval, optlen, value) {
+                    return -(error.code() as isize);
                 }
                 return 0;
             }
-            9 | 6 | 5 | 15 => {
-                // SO_KEEPALIVE, SO_BROADCAST, SO_DONTROUTE, SO_REUSEPORT
+            9 | 6 | 5 | 15 | 32 | 33 => {
+                // SO_KEEPALIVE, SO_BROADCAST, SO_DONTROUTE, SO_REUSEPORT,
+                // SO_SNDBUFFORCE, SO_RCVBUFFORCE
                 let val: i32 = 0; // Default disabled/false
                 if let Err(e) = write_user_value(optval, &val) {
                     return -(e.code() as isize);
@@ -513,9 +560,31 @@ pub fn sys_setsockopt(
                 }
                 return 0;
             }
-            7 | 8 | 9 | 6 | 5 | 15 | 32 | 33 => {
-                // SO_SNDBUF, SO_RCVBUF, SO_KEEPALIVE, SO_BROADCAST, SO_DONTROUTE, SO_REUSEPORT, SO_SNDBUFFORCE, SO_RCVBUFFORCE
-                // Stub: return success to avoid failures in applications tuning buffers/keepalives
+            7 | 8 => {
+                // SO_SNDBUF, SO_RCVBUF.
+                if optlen < core::mem::size_of::<i32>() {
+                    return -(LinuxError::EINVAL.code() as isize);
+                }
+                let requested: i32 = match read_user_value(optval) {
+                    Ok(value) => value,
+                    Err(error) => return -(error.code() as isize),
+                };
+                let capacity = match usize::try_from(requested)
+                    .ok()
+                    .and_then(|value| value.checked_mul(2))
+                {
+                    Some(value) if value > 0 => value,
+                    _ => return -(LinuxError::EINVAL.code() as isize),
+                };
+                let receive = optname == 8;
+                if let Err(error) = set_socket_buffer_capacity(&socket.inner, receive, capacity) {
+                    return -(error.code() as isize);
+                }
+                return 0;
+            }
+            9 | 6 | 5 | 15 | 32 | 33 => {
+                // SO_KEEPALIVE, SO_BROADCAST, SO_DONTROUTE, SO_REUSEPORT,
+                // SO_SNDBUFFORCE, SO_RCVBUFFORCE
                 return 0;
             }
             20 | 21 => {

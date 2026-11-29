@@ -282,27 +282,46 @@ impl<'a> SocketSetWrapper<'a> {
         socket::tcp::Socket::new(tcp_rx_buffer, tcp_tx_buffer)
     }
 
-    fn active_tcp_buffers(
-    ) -> AxResult<(
+    fn tcp_buffers(
+        recv_capacity: usize,
+        send_capacity: usize,
+    ) -> (
         socket::tcp::SocketBuffer<'a>,
         socket::tcp::SocketBuffer<'a>,
-    )> {
-        Ok((
-            socket::tcp::SocketBuffer::new(vec![0; TCP_RX_BUF_LEN]),
-            socket::tcp::SocketBuffer::new(vec![0; TCP_TX_BUF_LEN]),
-        ))
+    ) {
+        (
+            socket::tcp::SocketBuffer::new(vec![0; recv_capacity]),
+            socket::tcp::SocketBuffer::new(vec![0; send_capacity]),
+        )
+    }
+
+    pub fn resize_tcp_socket(
+        &self,
+        handle: SocketHandle,
+        recv_capacity: usize,
+        send_capacity: usize,
+    ) -> AxResult {
+        if recv_capacity == 0
+            || send_capacity == 0
+            || recv_capacity > TCP_RX_BUF_LEN
+            || send_capacity > TCP_TX_BUF_LEN
+        {
+            return Err(AxError::InvalidInput);
+        }
+        self.with_socket_mut::<socket::tcp::Socket, _, _>(handle, |socket| {
+            if socket.recv_capacity() == recv_capacity && socket.send_capacity() == send_capacity {
+                return Ok(());
+            }
+            let (rx_buffer, tx_buffer) = Self::tcp_buffers(recv_capacity, send_capacity);
+            socket
+                .replace_buffers(rx_buffer, tx_buffer)
+                .map_err(|_| AxError::InvalidInput)
+        })
     }
 
     pub fn grow_tcp_socket(&self, handle: SocketHandle) -> AxResult {
-        self.with_socket_mut::<socket::tcp::Socket, _, _>(handle, |socket| {
-            if socket.recv_capacity() >= TCP_RX_BUF_LEN {
-                return Ok(());
-            }
-            let (rx_buffer, tx_buffer) = Self::active_tcp_buffers()?;
-            socket
-                .replace_buffers(rx_buffer, tx_buffer)
-                .map_err(|_| AxError::WouldBlock)
-        })
+        self.resize_tcp_socket(handle, TCP_RX_BUF_LEN, TCP_TX_BUF_LEN)
+            .map_err(|_| AxError::WouldBlock)
     }
 
     pub fn new_udp_socket() -> socket::udp::Socket<'a> {
@@ -317,33 +336,79 @@ impl<'a> SocketSetWrapper<'a> {
         socket::udp::Socket::new(udp_rx_buffer, udp_tx_buffer)
     }
 
-    fn active_udp_buffers(
-    ) -> AxResult<(
+    fn udp_packet_queue_len(payload_capacity: usize) -> usize {
+        if payload_capacity >= UDP_RX_BUF_LEN {
+            UDP_PACKET_QUEUE_LEN
+        } else {
+            core::cmp::min(
+                UDP_PACKET_QUEUE_LEN,
+                core::cmp::max(
+                    UDP_IDLE_PACKET_QUEUE_LEN,
+                    payload_capacity.div_ceil(STANDARD_MTU),
+                ),
+            )
+        }
+    }
+
+    fn udp_buffers(
+        recv_capacity: usize,
+        send_capacity: usize,
+        recv_packets: usize,
+        send_packets: usize,
+    ) -> (
         socket::udp::PacketBuffer<'a>,
         socket::udp::PacketBuffer<'a>,
-    )> {
-        Ok((
+    ) {
+        (
             socket::udp::PacketBuffer::new(
-                vec![socket::udp::PacketMetadata::EMPTY; UDP_PACKET_QUEUE_LEN],
-                vec![0; UDP_RX_BUF_LEN],
+                vec![socket::udp::PacketMetadata::EMPTY; recv_packets],
+                vec![0; recv_capacity],
             ),
             socket::udp::PacketBuffer::new(
-                vec![socket::udp::PacketMetadata::EMPTY; UDP_PACKET_QUEUE_LEN],
-                vec![0; UDP_TX_BUF_LEN],
+                vec![socket::udp::PacketMetadata::EMPTY; send_packets],
+                vec![0; send_capacity],
             ),
-        ))
+        )
+    }
+
+    pub fn resize_udp_socket(
+        &self,
+        handle: SocketHandle,
+        recv_capacity: usize,
+        send_capacity: usize,
+    ) -> AxResult {
+        if recv_capacity == 0
+            || send_capacity == 0
+            || recv_capacity > UDP_RX_BUF_LEN
+            || send_capacity > UDP_TX_BUF_LEN
+        {
+            return Err(AxError::InvalidInput);
+        }
+        self.with_socket_mut::<socket::udp::Socket, _, _>(handle, |socket| {
+            if socket.payload_recv_capacity() == recv_capacity
+                && socket.payload_send_capacity() == send_capacity
+            {
+                return Ok(());
+            }
+            let recv_packets = core::cmp::max(
+                socket.packet_recv_capacity(),
+                Self::udp_packet_queue_len(recv_capacity),
+            );
+            let send_packets = core::cmp::max(
+                socket.packet_send_capacity(),
+                Self::udp_packet_queue_len(send_capacity),
+            );
+            let (rx_buffer, tx_buffer) =
+                Self::udp_buffers(recv_capacity, send_capacity, recv_packets, send_packets);
+            socket
+                .replace_buffers(rx_buffer, tx_buffer)
+                .map_err(|_| AxError::InvalidInput)
+        })
     }
 
     pub fn grow_udp_socket(&self, handle: SocketHandle) -> AxResult {
-        self.with_socket_mut::<socket::udp::Socket, _, _>(handle, |socket| {
-            if socket.payload_recv_capacity() >= UDP_RX_BUF_LEN {
-                return Ok(());
-            }
-            let (rx_buffer, tx_buffer) = Self::active_udp_buffers()?;
-            socket
-                .replace_buffers(rx_buffer, tx_buffer)
-                .map_err(|_| AxError::WouldBlock)
-        })
+        self.resize_udp_socket(handle, UDP_RX_BUF_LEN, UDP_TX_BUF_LEN)
+            .map_err(|_| AxError::WouldBlock)
     }
 
     pub fn new_icmp_socket() -> socket::icmp::Socket<'a> {
