@@ -87,6 +87,7 @@ impl std::error::Error for SendError {}
 pub enum RecvError {
     InvalidState,
     Finished,
+    Reset,
 }
 
 impl Display for RecvError {
@@ -94,6 +95,7 @@ impl Display for RecvError {
         match *self {
             RecvError::InvalidState => write!(f, "invalid state"),
             RecvError::Finished => write!(f, "operation finished"),
+            RecvError::Reset => write!(f, "connection reset"),
         }
     }
 }
@@ -442,6 +444,7 @@ pub struct Socket<'a> {
     assembler: Assembler,
     rx_buffer: SocketBuffer<'a>,
     rx_fin_received: bool,
+    rx_reset_received: bool,
     tx_buffer: SocketBuffer<'a>,
     /// Interval after which, if no inbound packets are received, the connection is aborted.
     timeout: Option<Duration>,
@@ -582,6 +585,7 @@ impl<'a> Socket<'a> {
             tx_buffer,
             rx_buffer,
             rx_fin_received: false,
+            rx_reset_received: false,
             timeout: None,
             keep_alive: None,
             hop_limit: None,
@@ -931,6 +935,7 @@ impl<'a> Socket<'a> {
         self.tx_buffer.clear();
         self.rx_buffer.clear();
         self.rx_fin_received = false;
+        self.rx_reset_received = false;
         self.listen_endpoint = IpListenEndpoint::default();
         self.tuple = None;
         self.local_seq_no = TcpSeqNumber::default();
@@ -1257,6 +1262,12 @@ impl<'a> Socket<'a> {
         self.rx_buffer.capacity()
     }
 
+    /// Return whether the peer reset the connection.
+    #[inline]
+    pub fn is_reset(&self) -> bool {
+        self.rx_reset_received
+    }
+
     /// Return the maximum number of bytes inside the transmit buffer.
     #[inline]
     pub fn send_capacity(&self) -> usize {
@@ -1351,6 +1362,12 @@ impl<'a> Socket<'a> {
     }
 
     fn recv_error_check(&mut self) -> Result<(), RecvError> {
+        if self.rx_reset_received {
+            if self.rx_buffer.is_empty() {
+                return Err(RecvError::Reset);
+            }
+            return Ok(());
+        }
         // We may have received some data inside the initial SYN, but until the connection
         // is fully open we must not dequeue any data, as it may be overwritten by e.g.
         // another (stale) SYN. (We do not support TCP Fast Open.)
@@ -1389,11 +1406,11 @@ impl<'a> Socket<'a> {
     ///
     /// This function errors if the receive half of the connection is not open.
     ///
-    /// If the receive half has been gracefully closed (with a FIN packet), `Err(Error::Finished)`
-    /// is returned. In this case, the previously received data is guaranteed to be complete.
+    /// If the receive half has been gracefully closed with a FIN packet, `Err(RecvError::Finished)`
+    /// is returned. The previously received data is complete in this case.
     ///
-    /// In all other cases, `Err(Error::Illegal)` is returned and previously received data (if any)
-    /// may be incomplete (truncated).
+    /// If the peer reset the connection, `Err(RecvError::Reset)` is returned after queued data
+    /// has been consumed. `Err(RecvError::InvalidState)` covers other invalid receive states.
     pub fn recv<'b, F, R>(&'b mut self, f: F) -> Result<R, RecvError>
     where
         F: FnOnce(&'b mut [u8]) -> (usize, R),
@@ -1434,6 +1451,7 @@ impl<'a> Socket<'a> {
     ///
     /// This function otherwise behaves identically to [recv_slice](#method.recv_slice).
     pub fn peek_slice(&mut self, data: &mut [u8]) -> Result<usize, RecvError> {
+        self.recv_error_check()?;
         Ok(self.rx_buffer.read_allocated(0, data))
     }
 
@@ -1875,6 +1893,7 @@ impl<'a> Socket<'a> {
             // RSTs in any other state close the socket.
             (_, TcpControl::Rst) => {
                 tcp_trace!("received RST");
+                self.rx_reset_received = self.assembler.is_empty();
                 self.set_state(State::Closed);
                 self.tuple = None;
                 return None;
@@ -7214,7 +7233,7 @@ mod test {
             (3, ())
         })
         .unwrap();
-        assert_eq!(s.recv(|_| (0, ())), Err(RecvError::InvalidState));
+        assert_eq!(s.recv(|_| (0, ())), Err(RecvError::Reset));
     }
 
     #[test]

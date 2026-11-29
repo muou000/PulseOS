@@ -1,6 +1,7 @@
 //! Socket option syscalls.
 //!
-//! Exposes getsockopt/setsockopt support for standard socket configuration options.
+//! Exposes getsockopt/setsockopt support for SO_REUSEADDR, SO_LINGER, TCP_NODELAY,
+//! TCP_INFO, and other standard socket configuration options.
 
 use core::sync::atomic::Ordering;
 use axerrno::LinuxError;
@@ -8,7 +9,9 @@ use kernel_log::*;
 use super::get_socket;
 use process::socket::SocketInner;
 
-use crate::impls::utils::{read_user_bytes, read_user_value, write_user_bytes, write_user_value};
+use crate::impls::utils::{
+    read_user_bytes, read_user_value, write_user_bytes, write_user_bytes_partial, write_user_value,
+};
 
 const TCP_INFO_LEN: usize = 104;
 
@@ -49,6 +52,20 @@ fn encode_tcp_info(info: net::TcpInfo) -> [u8; TCP_INFO_LEN] {
 struct TimeVal {
     tv_sec: i64,
     tv_usec: i64,
+}
+
+#[derive(Copy, Clone, Default, Debug)]
+#[repr(C)]
+struct Linger {
+    l_onoff: i32,
+    l_linger: i32,
+}
+
+pulse_user_abi::impl_user_abi_struct! {
+    for Linger, size = 8 => {
+        l_onoff: i32,
+        l_linger: i32,
+    }
 }
 
 pulse_user_abi::impl_user_abi_struct! {
@@ -267,6 +284,39 @@ pub fn sys_getsockopt(
     } else if level == 1 {
         // SOL_SOCKET
         match optname {
+            13 => {
+                // SO_LINGER
+                let len: u32 = match read_user_value(optlen) {
+                    Ok(l) => l,
+                    Err(e) => return -(e.code() as isize),
+                };
+                let linger = match &socket.inner {
+                    SocketInner::Tcp(s) => s.linger(),
+                    _ => return -(LinuxError::EOPNOTSUPP.code() as isize),
+                };
+                let value = Linger {
+                    l_onoff: if linger.enabled { 1 } else { 0 },
+                    l_linger: linger.timeout_secs.min(i32::MAX as u32) as i32,
+                };
+                let mut bytes = [0u8; core::mem::size_of::<Linger>()];
+                bytes[..4].copy_from_slice(&value.l_onoff.to_ne_bytes());
+                bytes[4..].copy_from_slice(&value.l_linger.to_ne_bytes());
+                let copy_len = core::cmp::min(len as usize, bytes.len());
+                if copy_len > 0 {
+                    let copied = match write_user_bytes_partial(optval, &bytes[..copy_len]) {
+                        Ok(n) => n,
+                        Err(e) => return -(e.code() as isize),
+                    };
+                    if copied != copy_len {
+                        return -(LinuxError::EFAULT.code() as isize);
+                    }
+                }
+                let returned_len = copy_len as u32;
+                if let Err(e) = write_user_value(optlen, &returned_len) {
+                    return -(e.code() as isize);
+                }
+                return 0;
+            }
             2 => {
                 // SO_REUSEADDR
                 let reuse = match &socket.inner {
@@ -604,6 +654,27 @@ pub fn sys_setsockopt(
     if level == 1 {
         // SOL_SOCKET
         match optname {
+            13 => {
+                // SO_LINGER
+                if optlen < core::mem::size_of::<Linger>() {
+                    return -(LinuxError::EINVAL.code() as isize);
+                }
+                let value: Linger = match read_user_value(optval) {
+                    Ok(v) => v,
+                    Err(e) => return -(e.code() as isize),
+                };
+                let socket = match &socket.inner {
+                    SocketInner::Tcp(s) => s,
+                    _ => return -(LinuxError::EOPNOTSUPP.code() as isize),
+                };
+                let seconds = if value.l_onoff == 0 {
+                    0
+                } else {
+                    value.l_linger.max(0) as u32
+                };
+                socket.set_linger(value.l_onoff != 0, seconds);
+                return 0;
+            }
             2 => {
                 // SO_REUSEADDR
                 if optlen < 4 {

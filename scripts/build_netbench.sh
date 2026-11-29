@@ -76,10 +76,8 @@ build_http() {
         5900600cc108041d0e38abd02354d7d3b14649c827c4266c0d550b87904f1141)"
     tar -xzf "${archive}"
 
-    # An abortive close is optional. PulseOS returns ENOPROTOOPT for SO_LINGER.
-    patch --fuzz=0 -d "${weighttp}" -p1 < "${repo}/scripts/weighttp-linger.patch"
     "${CC}" "${flags[@]}" -static "${darkhttpd}/darkhttpd.c" -o darkhttpd
-    "${CC}" "${flags[@]}" -static -pthread '-DPACKAGE_VERSION="0.5-pulse1"' \
+    "${CC}" "${flags[@]}" -static -pthread \
         "${weighttp}/src/weighttp.c" -lm -o weighttp
     "${STRIP}" darkhttpd weighttp
 

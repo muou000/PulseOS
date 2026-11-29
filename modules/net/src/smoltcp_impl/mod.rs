@@ -37,7 +37,9 @@ use smoltcp::{
 
 use self::listen_table::ListenTable;
 pub use self::{
-    dns::dns_query, icmp::IcmpSocket, tcp::run_tcp_endpoint_concurrency_checks, tcp::TcpSocket,
+    dns::dns_query,
+    icmp::IcmpSocket,
+    tcp::{TcpLinger, TcpSocket, run_tcp_endpoint_concurrency_checks},
     udp::UdpSocket,
 };
 macro_rules! env_or_default {
@@ -581,17 +583,30 @@ impl<'a> SocketSetWrapper<'a> {
         debug!("socket {}: destroyed", handle);
     }
 
-    fn close_tcp(&self, handle: SocketHandle) {
+    fn close_tcp(&self, handle: SocketHandle, linger: tcp::TcpLinger) {
         let mut table = self.0.lock();
         SOCKET_WAIT_QUEUES.lock().remove(&handle);
         let socket = table.sockets.get_mut::<socket::tcp::Socket>(handle);
-        socket.close();
+        let mode = if linger.enabled {
+            if linger.timeout_secs == 0 {
+                socket.abort();
+                tcp::ClosingMode::Abortive
+            } else {
+                socket.close();
+                tcp::ClosingMode::Linger(core::time::Duration::from_secs(
+                    linger.timeout_secs as u64,
+                ))
+            }
+        } else {
+            socket.close();
+            tcp::ClosingMode::Default
+        };
         if socket.remote_endpoint().is_none() {
             table.sockets.remove(handle);
             return;
         }
 
-        let closing = tcp::ClosingTcp::new(handle, socket, monotonic_time());
+        let closing = tcp::ClosingTcp::new(handle, socket, monotonic_time(), mode);
         table.closing_tcp.push(closing);
         drop(table);
         schedule_poll();

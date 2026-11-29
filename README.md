@@ -245,7 +245,7 @@ mremap01
 | --- | --- | --- |
 | TCP / UDP 传输 | `iperf3` 3.22.1 | TCP 收发吞吐，UDP 接收速率、丢包数与抖动 |
 | HTTP 静态文件服务 | `darkhttpd` 1.17 | GET 的状态码、正文和字节数 |
-| 并发 HTTP 客户端 | `weighttp` 0.5-pulse1 | 成功响应数、每秒请求数、延迟分布、连接复用次数 |
+| 并发 HTTP 客户端 | `weighttp` 0.5 | 成功响应数、每秒请求数、延迟分布、连接复用次数 |
 
 三条命令均在 `/usr/bin`。两份测试镜像还提供 lmbench 的 `/opt/lmbench/bin/{lat_tcp,lat_udp,lat_connect,bw_tcp}`。构建 QEMU 测试盘时，`make img` 会下载并校验对应架构的网络工具包。提前运行 `./scripts/fetch-rootfs.sh --tests` 后可离线制盘。要从源代码重建工具包，在安装相应 Linux GNU 交叉工具链的主机运行 `./scripts/build_netbench.sh riscv64` 或 `./scripts/build_netbench.sh loongarch64`，产物位于 `target/netbench/`。[iperf3 用法](https://software.es.net/iperf/invoking.html) · [darkhttpd](https://unix4lyfe.org/darkhttpd/) · [weighttp](https://github.com/lighttpd/weighttp/tree/weighttp-0.5)
 
@@ -259,7 +259,7 @@ iperf3 -4 -c 127.0.0.1 -u -b 1M -l 512 -t 3
 kill "$server"
 ```
 
-PulseOS 尚未实现 `SO_LINGER`。镜像里的 weighttp 在该选项返回 `ENOPROTOOPT` 时使用系统默认的连接关闭行为。下面用两个并发连接请求镜像里的固定页面。检查 `status_codes.2xx` 等于 16、`response_counts.fail` 和 `errs` 都是 0，以及 `traffic.bytes_body` 等于页面字节数的 16 倍，再比较吞吐和延迟。去掉 `-k` 可以测逐请求新建连接的开销。
+PulseOS 支持 TCP `SO_LINGER` 的默认关闭、零超时中止和正超时有限等待语义。镜像里的原版 weighttp 0.5 会在每次连接关闭前启用零超时 linger。下面用两个并发连接请求镜像里的固定页面。检查 `status_codes.2xx` 等于 16、`response_counts.fail` 和 `errs` 都是 0，以及 `traffic.bytes_body` 等于页面字节数的 16 倍，再比较吞吐和延迟。去掉 `-k` 可以测逐请求新建连接的开销。
 
 ```sh
 darkhttpd /opt/netbench/www --addr 127.0.0.1 --port 8080 --no-listing >/tmp/darkhttpd.log 2>&1 & server=$!

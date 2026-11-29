@@ -31,7 +31,7 @@ cfg_if::cfg_if! {
     }
 }
 
-pub use self::net_impl::{run_tcp_endpoint_concurrency_checks, TcpSocket};
+pub use self::net_impl::{run_tcp_endpoint_concurrency_checks, TcpLinger, TcpSocket};
 pub use smoltcp::socket::tcp::{CongestionControl, TcpInfo};
 pub use self::net_impl::UdpSocket;
 pub use self::net_impl::IcmpSocket;
