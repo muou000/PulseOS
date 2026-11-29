@@ -585,6 +585,16 @@ impl Thread {
         value // the mutex guard has already been dropped before IRQ restoration
     }
 
+    /// Reads the cumulative time this thread has spent executing on a CPU.
+    ///
+    /// The scheduler owns the clock while it publishes a context switch. A
+    /// syscall reader may wait briefly for that transition to finish so a
+    /// clock read does not fail spuriously with lock contention.
+    pub fn on_cpu_time_ns(&self, now_ns: u64) -> u64 {
+        let _irq_guard = kernel_guard::IrqSave::new();
+        self.sampling_clock.lock().read(now_ns)
+    }
+
     pub fn on_enter_cpu(self: &Arc<Self>) {
         let _irq_guard = kernel_guard::IrqSave::new();
         self.sampling_clock.lock().enter(hal::time::monotonic_time_nanos());
