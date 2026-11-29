@@ -6,7 +6,7 @@ use core::{
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use spin::Mutex;
 
-use axerrno::{LinuxError, LinuxResult};
+use axerrno::{AxError, LinuxError, LinuxResult};
 use io::PollState;
 use net::{IcmpSocket, TcpSocket, UdpSocket};
 use poll::IoEvents;
@@ -603,6 +603,14 @@ impl Socket {
             rx_shutdown: AtomicBool::new(false),
             tx_shutdown: AtomicBool::new(false),
         }
+    }
+}
+
+pub fn map_socket_io_error(error: AxError) -> LinuxError {
+    if error == AxError::TimedOut {
+        LinuxError::EAGAIN
+    } else {
+        LinuxError::from(error.canonicalize())
     }
 }
 
@@ -1536,15 +1544,15 @@ impl FdObject for Socket {
             return Ok(0);
         }
         match &self.inner {
-            SocketInner::Tcp(s) => s.recv(buf).map_err(|e| LinuxError::from(e.canonicalize())),
+            SocketInner::Tcp(s) => s.recv(buf).map_err(map_socket_io_error),
             SocketInner::Udp(s) => s
                 .recv_from(buf)
                 .map(|(n, _)| n)
-                .map_err(|e| LinuxError::from(e.canonicalize())),
+                .map_err(map_socket_io_error),
             SocketInner::Icmp(s) => s
                 .recv_from(buf)
                 .map(|(n, _)| n)
-                .map_err(|e| LinuxError::from(e.canonicalize())),
+                .map_err(map_socket_io_error),
             SocketInner::Local(s) => s.read(buf),
             SocketInner::Packet(_) => Ok(0),
             SocketInner::Netlink(s) => s.read(buf),
@@ -1556,8 +1564,8 @@ impl FdObject for Socket {
             return Err(LinuxError::EPIPE);
         }
         match &self.inner {
-            SocketInner::Tcp(s) => s.send(buf).map_err(|e| LinuxError::from(e.canonicalize())),
-            SocketInner::Udp(s) => s.send(buf).map_err(|e| LinuxError::from(e.canonicalize())),
+            SocketInner::Tcp(s) => s.send(buf).map_err(map_socket_io_error),
+            SocketInner::Udp(s) => s.send(buf).map_err(map_socket_io_error),
             SocketInner::Icmp(_) => Err(LinuxError::EDESTADDRREQ),
             SocketInner::Local(s) => s.write(buf),
             SocketInner::Packet(_) => Ok(buf.len()),

@@ -17,6 +17,7 @@ use spin::{Once, RwLock};
 
 use super::{
     LISTEN_TABLE, SOCKET_SET, SocketPollRegistration, SocketSetWrapper, SocketWaitQueues,
+    TCP_RX_BUF_LEN, TCP_TX_BUF_LEN,
     addr::{UNSPECIFIED_ENDPOINT, from_core_sockaddr, into_core_sockaddr, is_unspecified},
     block_on_socket_io, deadline_from_ticks, register_wait_queue, schedule_poll, socket_deadline,
     unregister_wait_queue,
@@ -33,6 +34,21 @@ const STATE_BUSY: u8 = 1;
 const STATE_CONNECTING: u8 = 2;
 const STATE_CONNECTED: u8 = 3;
 const STATE_LISTENING: u8 = 4;
+
+#[derive(Clone, Copy)]
+struct BufferSizes {
+    recv: Option<usize>,
+    send: Option<usize>,
+}
+
+impl BufferSizes {
+    const fn idle() -> Self {
+        Self {
+            recv: None,
+            send: None,
+        }
+    }
+}
 
 const fn local_addr_is_available(state: u8) -> bool {
     matches!(
@@ -83,6 +99,7 @@ pub struct TcpSocket {
     listener_nagle: Once<Arc<AtomicBool>>,
     rcv_timeout: AtomicU64,
     snd_timeout: AtomicU64,
+    buffer_sizes: Mutex<BufferSizes>,
     pub multicast_groups: Mutex<alloc::vec::Vec<alloc::vec::Vec<u8>>>,
     wait_queues: Arc<SocketWaitQueues>,
 }
@@ -107,6 +124,7 @@ impl TcpSocket {
             listener_nagle: Once::new(),
             rcv_timeout: AtomicU64::new(0),
             snd_timeout: AtomicU64::new(0),
+            buffer_sizes: Mutex::new(BufferSizes::idle()),
             multicast_groups: Mutex::new(alloc::vec::Vec::new()),
             wait_queues,
         }
@@ -130,6 +148,7 @@ impl TcpSocket {
             listener_nagle: Once::new(),
             rcv_timeout: AtomicU64::new(0),
             snd_timeout: AtomicU64::new(0),
+            buffer_sizes: Mutex::new(BufferSizes::idle()),
             multicast_groups: Mutex::new(alloc::vec::Vec::new()),
             wait_queues,
         }
@@ -247,7 +266,7 @@ impl TcpSocket {
     fn begin_connect_common(&self, remote_addr: SocketAddr) -> AxResult<()> {
         self.update_state(STATE_CLOSED, STATE_CONNECTING, || {
             let handle = self.handle;
-            SOCKET_SET.grow_tcp_socket(handle)?;
+            self.grow_buffers()?;
 
             let remote_endpoint = from_core_sockaddr(remote_addr);
             let mut bound_endpoint = self.bound_endpoint()?;
@@ -476,7 +495,17 @@ impl TcpSocket {
     fn accept_once_locked(&self, local_port: u16) -> AxResult<TcpSocket> {
         match LISTEN_TABLE.accept(local_port) {
             Ok((handle, (local_addr, peer_addr))) => {
-                if let Err(error) = SOCKET_SET.grow_tcp_socket(handle) {
+                let configured = *self.buffer_sizes.lock();
+                let result = if configured.recv.is_some() || configured.send.is_some() {
+                    SOCKET_SET.resize_tcp_socket(
+                        handle,
+                        configured.recv.unwrap_or(TCP_RX_BUF_LEN),
+                        configured.send.unwrap_or(TCP_TX_BUF_LEN),
+                    )
+                } else {
+                    SOCKET_SET.grow_tcp_socket(handle)
+                };
+                if let Err(error) = result {
                     SOCKET_SET.remove_and_unregister(handle);
                     return Err(error);
                 }
@@ -489,6 +518,7 @@ impl TcpSocket {
                     peer_addr,
                     wait_queues,
                 );
+                *child.buffer_sizes.lock() = configured;
                 let linger = self.linger();
                 child.set_linger(linger.enabled, linger.timeout_secs);
                 Ok(child)
@@ -788,8 +818,67 @@ impl TcpSocket {
         SOCKET_SET.with_socket_mut::<tcp::Socket, _, _>(self.handle, |socket| f(Some(socket)))
     }
 
+    /// Return the live TCP metrics exposed by `TCP_INFO`.
+    pub fn tcp_info(&self) -> tcp::TcpInfo {
+        self.with_socket(|socket| socket.map(|socket| socket.tcp_info()))
+            .expect("TCP socket handle must remain registered")
+    }
+
+    /// Return the current congestion controller name.
+    pub fn congestion_control_name(&self) -> &'static str {
+        self.with_socket(|socket| socket.map(|socket| socket.congestion_control().name()))
+            .expect("TCP socket handle must remain registered")
+    }
+
+    /// Select a congestion controller by its Linux socket option name.
+    pub fn set_congestion_control(&self, name: &str) -> AxResult {
+        let control = tcp::CongestionControl::from_name(name)
+            .ok_or_else(|| ax_err_type!(InvalidInput, "unsupported TCP congestion controller"))?;
+        self.with_socket_mut(|socket| {
+            socket
+                .expect("TCP socket handle must remain registered")
+                .set_congestion_control(control)
+        });
+        Ok(())
+    }
+
     pub fn recv_queue(&self) -> usize {
         self.with_socket(|socket| socket.map(|s| s.recv_queue()).unwrap_or(0))
+    }
+
+    pub fn recv_buffer_capacity(&self) -> usize {
+        self.with_socket(|socket| socket.map(|s| s.recv_capacity()).unwrap_or(0))
+    }
+
+    pub fn send_buffer_capacity(&self) -> usize {
+        self.with_socket(|socket| socket.map(|s| s.send_capacity()).unwrap_or(0))
+    }
+
+    pub fn set_recv_buffer_capacity(&self, capacity: usize) -> AxResult {
+        let mut configured = self.buffer_sizes.lock();
+        let send_capacity = self.send_buffer_capacity();
+        SOCKET_SET.resize_tcp_socket(self.handle, capacity, send_capacity)?;
+        configured.recv = Some(capacity);
+        Ok(())
+    }
+
+    pub fn set_send_buffer_capacity(&self, capacity: usize) -> AxResult {
+        let mut configured = self.buffer_sizes.lock();
+        let recv_capacity = self.recv_buffer_capacity();
+        SOCKET_SET.resize_tcp_socket(self.handle, recv_capacity, capacity)?;
+        configured.send = Some(capacity);
+        Ok(())
+    }
+
+    fn grow_buffers(&self) -> AxResult {
+        let configured = *self.buffer_sizes.lock();
+        let recv_capacity = configured.recv.unwrap_or(TCP_RX_BUF_LEN);
+        let send_capacity = configured.send.unwrap_or(TCP_TX_BUF_LEN);
+        if configured.recv.is_some() || configured.send.is_some() {
+            SOCKET_SET.resize_tcp_socket(self.handle, recv_capacity, send_capacity)
+        } else {
+            SOCKET_SET.grow_tcp_socket(self.handle)
+        }
     }
 
     /// Returns the wait queue for this socket.

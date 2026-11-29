@@ -214,6 +214,8 @@ repository.workspace = true
 [features]
 default = []
 net = ["axfeat/net"]
+net-tcp-reno = ["net", "axfeat/net-tcp-reno"]
+net-tcp-cubic = ["net", "axfeat/net-tcp-cubic"]
 fat = ["pulse_syscalls/fat"]
 qemu = [
     "dep:axplat-riscv64-qemu-virt",

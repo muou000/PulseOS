@@ -34,6 +34,23 @@ pub(crate) enum ClockSource {
     Monotonic,
     ProcessCpu,
     ThreadCpu,
+    ThreadCpuTarget(u64),
+}
+
+const CPUCLOCK_FLAGS_MASK: u32 = 0x7;
+const CPUCLOCK_THREAD_SCHED_FLAGS: u32 = 0x6;
+
+fn decode_thread_cpu_clockid(clockid: i32) -> Option<u64> {
+    // Linux encodes pthread_getcpuclockid() clocks as
+    // `((!tid) << 3) | 6`. Keep the sign check so an
+    // arbitrary positive integer with the same low bits is not treated as a
+    // per-thread clock.
+    if clockid >= 0 || (clockid as u32 & CPUCLOCK_FLAGS_MASK) != CPUCLOCK_THREAD_SCHED_FLAGS {
+        return None;
+    }
+
+    let tid = (!(clockid as u32) >> 3) as u64;
+    (tid != 0).then_some(tid)
 }
 
 pub(crate) fn parse_clock(clockid: i32) -> Result<ClockSource, LinuxError> {
@@ -44,7 +61,9 @@ pub(crate) fn parse_clock(clockid: i32) -> Result<ClockSource, LinuxError> {
         }
         CLOCK_PROCESS_CPUTIME_ID => Ok(ClockSource::ProcessCpu),
         CLOCK_THREAD_CPUTIME_ID => Ok(ClockSource::ThreadCpu),
-        _ => Err(LinuxError::EINVAL),
+        _ => decode_thread_cpu_clockid(clockid)
+            .map(ClockSource::ThreadCpuTarget)
+            .ok_or(LinuxError::EINVAL),
     }
 }
 
@@ -86,6 +105,26 @@ mod tests {
             (CLOCK_BOOTTIME, ClockSource::Monotonic),
         ] {
             assert_eq!(parse_clock(clockid as i32), Ok(source), "clockid={clockid}");
+        }
+    }
+
+    #[test]
+    fn pthread_cpu_clockid_decodes_linux_thread_id_encoding() {
+        let clockid = (((!236_141u32) << 3) | CPUCLOCK_THREAD_SCHED_FLAGS) as i32;
+        assert_eq!(
+            parse_clock(clockid),
+            Ok(ClockSource::ThreadCpuTarget(236_141))
+        );
+    }
+
+    #[test]
+    fn pthread_cpu_clockid_rejects_non_thread_or_non_scheduler_encodings() {
+        for clockid in [
+            10,
+            (((!236_141u32) << 3) | 1) as i32,
+            (((!236_141u32) << 3) | 5) as i32,
+        ] {
+            assert_eq!(parse_clock(clockid), Err(LinuxError::EINVAL));
         }
     }
 

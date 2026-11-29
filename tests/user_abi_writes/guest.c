@@ -6,10 +6,10 @@ enum {
     SYS_exit_group = 94, SYS_getitimer = 102, SYS_clock_gettime = 113,
     SYS_sched_getparam = 121, SYS_sigaltstack = 132, SYS_reboot = 142, SYS_sysinfo = 179,
     SYS_semget = 190, SYS_semctl = 191, SYS_socket = 198, SYS_bind = 200,
-    SYS_getsockname = 204, SYS_sendto = 206,
+    SYS_getsockname = 204, SYS_sendto = 206, SYS_setsockopt = 208,
     SYS_getsockopt = 209, SYS_recvmsg = 212,
     SYS_munmap = 215, SYS_mmap = 222, SYS_mprotect = 226,
-    EFAULT = 14,
+    EFAULT = 14, EINVAL = 22,
 };
 
 static long syscall6(long nr, usize x0, usize x1, usize x2, usize x3, usize x4, usize x5)
@@ -146,13 +146,28 @@ __attribute__((noreturn)) void _start(void)
     unsigned len = 4;
     fill(output, sizeof(output), 0xa5);
     expect("getsockopt", CALL5(SYS_getsockopt, socket, 1, 7, output, &len), 0);
-    expect("getsockopt-native-value", *(unsigned *)output, 65536);
+    expect("getsockopt-native-value", *(unsigned *)output, 16384);
     expect("getsockopt-native-length", len, 4);
     expect_fill("getsockopt-output-length", output + 4, 4, 0xa5);
     expect("getsockopt-invalid-output", CALL5(SYS_getsockopt, socket, 1, 7, 1, &len), -EFAULT);
     fill(page + 4094, 2, 0xa5);
     expect("getsockopt-output-fault", CALL5(SYS_getsockopt, socket, 1, 7, page + 4094, &len), -EFAULT);
-    expect_fill("getsockopt-fault-prefix", page + 4094, 2, 0);
+    expect("getsockopt-fault-prefix-zero", page[4094], 0);
+    expect("getsockopt-fault-prefix-value", page[4095], 64);
+    int requested = 16 * 1024;
+    expect("setsockopt-sndbuf-16k", CALL5(SYS_setsockopt, socket, 1, 7, &requested, sizeof(requested)), 0);
+    len = 4;
+    expect("getsockopt-sndbuf-16k", CALL5(SYS_getsockopt, socket, 1, 7, output, &len), 0);
+    expect("getsockopt-sndbuf-16k-value", *(unsigned *)output, 32 * 1024);
+    requested = 128 * 1024;
+    expect("setsockopt-rcvbuf-128k", CALL5(SYS_setsockopt, socket, 1, 8, &requested, sizeof(requested)), 0);
+    len = 4;
+    expect("getsockopt-rcvbuf-128k", CALL5(SYS_getsockopt, socket, 1, 8, output, &len), 0);
+    expect("getsockopt-rcvbuf-128k-value", *(unsigned *)output, 256 * 1024);
+    requested = 0;
+    expect("setsockopt-zero", CALL5(SYS_setsockopt, socket, 1, 7, &requested, sizeof(requested)), -EINVAL);
+    requested = 3 * 1024 * 1024;
+    expect("setsockopt-over-limit", CALL5(SYS_setsockopt, socket, 1, 7, &requested, sizeof(requested)), -EINVAL);
     CALL(SYS_close, socket, 0, 0);
     long receiver = descriptor("udp-receiver", CALL(SYS_socket, 2, 2, 0));
     long sender = descriptor("udp-sender", CALL(SYS_socket, 2, 2, 0));

@@ -407,6 +407,29 @@ pub enum CongestionControl {
     Cubic,
 }
 
+impl CongestionControl {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            #[cfg(feature = "socket-tcp-reno")]
+            Self::Reno => "reno",
+            #[cfg(feature = "socket-tcp-cubic")]
+            Self::Cubic => "cubic",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "none" => Some(Self::None),
+            #[cfg(feature = "socket-tcp-reno")]
+            "reno" => Some(Self::Reno),
+            #[cfg(feature = "socket-tcp-cubic")]
+            "cubic" => Some(Self::Cubic),
+            _ => None,
+        }
+    }
+}
+
 /// A Transmission Control Protocol socket.
 ///
 /// A TCP socket may passively listen for connections or actively connect to another endpoint.
@@ -462,6 +485,8 @@ pub struct Socket<'a> {
     remote_has_sack: bool,
     /// The maximum number of data octets that the remote side may receive.
     remote_mss: usize,
+    /// The maximum segment size advertised by the local interface.
+    local_mss: usize,
     /// The timestamp of the last packet received.
     remote_last_ts: Option<Instant>,
     /// The sequence number of the last packet received, used for sACK
@@ -486,6 +511,10 @@ pub struct Socket<'a> {
 
     /// The congestion control algorithm.
     congestion_controller: congestion::AnyController,
+    /// Number of retransmitted segments for this connection.
+    total_retrans: u32,
+    /// End of the sequence range currently being retransmitted, if any.
+    retransmit_end: Option<TcpSeqNumber>,
 
     #[cfg(feature = "async")]
     rx_waker: WakerRegistration,
@@ -494,6 +523,40 @@ pub struct Socket<'a> {
 }
 
 const DEFAULT_MSS: usize = 536;
+
+/// Observable TCP state exported to the socket option layer.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct TcpInfo {
+    pub state: u8,
+    pub snd_mss: usize,
+    pub rcv_mss: usize,
+    pub unacked: usize,
+    pub rtt_ms: u32,
+    pub rttvar_ms: u32,
+    pub rto_ms: u32,
+    pub snd_cwnd_bytes: usize,
+    pub recv_space: usize,
+    pub snd_wnd: usize,
+    pub rcv_wnd: usize,
+    pub notsent_bytes: usize,
+    pub retransmits: u32,
+    pub total_retrans: u32,
+    pub congestion_control: CongestionControl,
+}
+
+impl TcpInfo {
+    /// Return the congestion window in Linux `tcpi_snd_cwnd` units.
+    pub fn snd_cwnd_segments(self) -> u32 {
+        if self.snd_cwnd_bytes == 0 || self.snd_mss == 0 {
+            0
+        } else {
+            self.snd_cwnd_bytes
+                .div_ceil(self.snd_mss)
+                .try_into()
+                .unwrap_or(u32::MAX)
+        }
+    }
+}
 
 impl<'a> Socket<'a> {
     #[allow(unused_comparisons)] // small usize platforms always pass rx_capacity check
@@ -539,6 +602,7 @@ impl<'a> Socket<'a> {
             remote_win_scale: None,
             remote_has_sack: false,
             remote_mss: DEFAULT_MSS,
+            local_mss: DEFAULT_MSS,
             remote_last_ts: None,
             local_rx_last_ack: None,
             local_rx_last_seq: None,
@@ -548,6 +612,8 @@ impl<'a> Socket<'a> {
             challenge_ack_timer: Instant::from_secs(0),
             nagle: true,
             congestion_controller: congestion::AnyController::new(),
+            total_retrans: 0,
+            retransmit_end: None,
 
             #[cfg(feature = "async")]
             rx_waker: WakerRegistration::new(),
@@ -578,7 +644,7 @@ impl<'a> Socket<'a> {
     pub fn set_congestion_control(&mut self, congestion_control: CongestionControl) {
         use congestion::*;
 
-        self.congestion_controller = match congestion_control {
+        let mut controller = match congestion_control {
             CongestionControl::None => AnyController::None(no_control::NoControl),
 
             #[cfg(feature = "socket-tcp-reno")]
@@ -586,7 +652,12 @@ impl<'a> Socket<'a> {
 
             #[cfg(feature = "socket-tcp-cubic")]
             CongestionControl::Cubic => AnyController::Cubic(cubic::Cubic::new()),
-        }
+        };
+        controller.inner_mut().set_mss(self.remote_mss);
+        controller
+            .inner_mut()
+            .set_remote_window(self.remote_win_len);
+        self.congestion_controller = controller;
     }
 
     /// Return the current congestion control algorithm.
@@ -799,6 +870,60 @@ impl<'a> Socket<'a> {
         self.state
     }
 
+    /// Return the Linux numeric state code used by `struct tcp_info`.
+    fn linux_state(&self) -> u8 {
+        match self.state {
+            State::Established => 1,
+            State::SynSent => 2,
+            State::SynReceived => 3,
+            State::FinWait1 => 4,
+            State::FinWait2 => 5,
+            State::TimeWait => 6,
+            State::Closed => 7,
+            State::CloseWait => 8,
+            State::LastAck => 9,
+            State::Listen => 10,
+            State::Closing => 11,
+        }
+    }
+
+    /// Return the live metrics used by `TCP_INFO` and `TCP_CONGESTION`.
+    pub fn tcp_info(&self) -> TcpInfo {
+        let snd_mss = self.local_mss.min(self.remote_mss);
+        let unacked_bytes = if self.remote_last_seq >= self.local_seq_no {
+            self.remote_last_seq - self.local_seq_no
+        } else {
+            0
+        };
+        let congestion_control = self.congestion_control();
+        let snd_cwnd_bytes = match congestion_control {
+            CongestionControl::None => 0,
+            _ => self.congestion_controller.inner().window(),
+        };
+
+        TcpInfo {
+            state: self.linux_state(),
+            snd_mss,
+            rcv_mss: self.local_mss,
+            unacked: if snd_mss == 0 {
+                0
+            } else {
+                unacked_bytes.div_ceil(snd_mss)
+            },
+            rtt_ms: self.rtte.rtt,
+            rttvar_ms: self.rtte.deviation,
+            rto_ms: self.rtte.retransmission_timeout().total_millis() as u32,
+            snd_cwnd_bytes,
+            recv_space: self.rx_buffer.window(),
+            snd_wnd: self.remote_win_len,
+            rcv_wnd: self.rx_buffer.window(),
+            notsent_bytes: self.tx_buffer.len().saturating_sub(unacked_bytes),
+            retransmits: self.rtte.rto_count as u32,
+            total_retrans: self.total_retrans,
+            congestion_control,
+        }
+    }
+
     fn reset(&mut self) {
         let rx_cap_log2 =
             mem::size_of::<usize>() * 8 - self.rx_buffer.capacity().leading_zeros() as usize;
@@ -822,9 +947,12 @@ impl<'a> Socket<'a> {
         self.remote_win_scale = None;
         self.remote_win_shift = rx_cap_log2.saturating_sub(16) as u8;
         self.remote_mss = DEFAULT_MSS;
+        self.local_mss = DEFAULT_MSS;
         self.remote_last_ts = None;
         self.ack_delay_timer = AckDelayTimer::Idle;
         self.challenge_ack_timer = Instant::from_secs(0);
+        self.total_retrans = 0;
+        self.retransmit_end = None;
 
         #[cfg(feature = "async")]
         {
@@ -2222,6 +2350,16 @@ impl<'a> Socket<'a> {
             return Ok(());
         }
 
+        let ip_header_len = match self.tuple.unwrap().local.addr {
+            #[cfg(feature = "proto-ipv4")]
+            IpAddress::Ipv4(_) => crate::wire::IPV4_HEADER_LEN,
+            #[cfg(feature = "proto-ipv6")]
+            IpAddress::Ipv6(_) => crate::wire::IPV6_HEADER_LEN,
+        };
+        self.local_mss = cx
+            .ip_mtu()
+            .saturating_sub(ip_header_len + TCP_HEADER_LEN);
+
         if self.remote_last_ts.is_none() {
             // We get here in exactly two cases:
             //  1) This socket just transitioned into SYN-SENT.
@@ -2246,6 +2384,7 @@ impl<'a> Socket<'a> {
             if let Some(retransmit_delta) = self.timer.should_retransmit(cx.now()) {
                 // If a retransmit timer expired, we should resend data starting at the last ACK.
                 net_debug!("retransmitting at t+{}", retransmit_delta);
+                self.retransmit_end = Some(self.remote_last_seq);
 
                 // Rewind "last sequence number sent", as if we never
                 // had sent them. This will cause all data in the queue
@@ -2477,8 +2616,23 @@ impl<'a> Socket<'a> {
             return Ok(());
         }
 
+        if repr.segment_len() > 0 {
+            if let Some(retransmit_end) = self.retransmit_end {
+                if repr.control != TcpControl::Rst && repr.seq_number < retransmit_end {
+                    self.total_retrans = self.total_retrans.saturating_add(1);
+                }
+            }
+        }
+
         // We've sent a packet successfully, so we can update the internal state now.
         self.remote_last_seq = repr.seq_number + repr.segment_len();
+        if self
+            .retransmit_end
+            .map(|retransmit_end| self.remote_last_seq >= retransmit_end)
+            .unwrap_or(false)
+        {
+            self.retransmit_end = None;
+        }
         self.remote_last_ack = repr.ack_number;
         self.remote_last_win = repr.window_len;
 
@@ -7513,19 +7667,66 @@ mod test {
     fn test_set_get_congestion_control() {
         let mut s = socket_established();
 
+        assert_eq!(CongestionControl::from_name("none"), Some(CongestionControl::None));
+        assert_eq!(CongestionControl::None.name(), "none");
+
         #[cfg(feature = "socket-tcp-reno")]
         {
             s.set_congestion_control(CongestionControl::Reno);
             assert_eq!(s.congestion_control(), CongestionControl::Reno);
+            assert_eq!(CongestionControl::from_name("reno"), Some(CongestionControl::Reno));
+            assert_eq!(CongestionControl::Reno.name(), "reno");
         }
 
         #[cfg(feature = "socket-tcp-cubic")]
         {
             s.set_congestion_control(CongestionControl::Cubic);
             assert_eq!(s.congestion_control(), CongestionControl::Cubic);
+            assert_eq!(CongestionControl::from_name("cubic"), Some(CongestionControl::Cubic));
+            assert_eq!(CongestionControl::Cubic.name(), "cubic");
         }
 
         s.set_congestion_control(CongestionControl::None);
         assert_eq!(s.congestion_control(), CongestionControl::None);
+    }
+
+    #[test]
+    fn tcp_info_reports_live_state_and_units() {
+        let mut s = socket_established();
+        s.socket.set_congestion_control(CongestionControl::None);
+        let info = s.socket.tcp_info();
+
+        assert_eq!(info.state, 1); // TCP_ESTABLISHED
+        assert_eq!(info.snd_mss, DEFAULT_MSS);
+        assert_eq!(info.rtt_ms, RTTE_INITIAL_RTT);
+        assert_eq!(info.total_retrans, 0);
+        assert_eq!(info.congestion_control, CongestionControl::None);
+        assert_eq!(info.snd_cwnd_segments(), 0);
+
+        let mut info = info;
+        info.snd_cwnd_bytes = 2 * info.snd_mss + 1;
+        info.congestion_control = CongestionControl::None;
+        assert_eq!(info.snd_cwnd_segments(), 3);
+
+        #[cfg(feature = "socket-tcp-reno")]
+        {
+            let mut s = socket_established();
+            s.socket.set_congestion_control(CongestionControl::Reno);
+            let info = s.socket.tcp_info();
+            assert!(info.snd_cwnd_bytes > 0);
+            assert!(info.snd_cwnd_segments() > 0);
+        }
+
+        #[cfg(all(
+            feature = "socket-tcp-cubic",
+            not(feature = "socket-tcp-reno")
+        ))]
+        {
+            let mut s = socket_established();
+            s.socket.set_congestion_control(CongestionControl::Cubic);
+            let info = s.socket.tcp_info();
+            assert!(info.snd_cwnd_bytes > 0);
+            assert!(info.snd_cwnd_segments() > 0);
+        }
     }
 }

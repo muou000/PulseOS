@@ -250,6 +250,25 @@ impl<'a, H> PacketBuffer<'a, H> {
         self.payload_ring.capacity()
     }
 
+    /// Check whether the backing storage can preserve queued packet metadata and payloads.
+    pub fn can_replace_with(&self, replacement: &PacketBuffer<'a, H>) -> bool {
+        replacement.metadata_ring.capacity() >= self.metadata_ring.len()
+            && replacement.payload_ring.capacity() >= self.payload_ring.len()
+    }
+
+    /// Replace the backing storage while preserving queued packet metadata and payloads.
+    pub fn replace_with(&mut self, mut replacement: PacketBuffer<'a, H>) -> Result<(), ()>
+    where
+        H: Copy,
+    {
+        if !self.can_replace_with(&replacement) {
+            return Err(());
+        }
+        self.metadata_ring.replace(replacement.metadata_ring)?;
+        self.payload_ring.replace(replacement.payload_ring)?;
+        Ok(())
+    }
+
     /// Reset the packet buffer and clear any staged.
     #[allow(unused)]
     pub(crate) fn reset(&mut self) {
@@ -412,6 +431,32 @@ mod test {
         assert!(buffer.enqueue(4, ()).is_ok());
         assert!(buffer.dequeue().is_ok());
         assert!(buffer.enqueue(5, ()).is_ok());
+    }
+
+    #[test]
+    fn replace_preserves_wrapped_packets() {
+        let mut buffer = buffer();
+        buffer.enqueue(6, ()).unwrap().copy_from_slice(b"abcdef");
+        buffer.enqueue(8, ()).unwrap().copy_from_slice(b"ghijklmn");
+        assert_eq!(buffer.dequeue().unwrap().1, b"abcdef");
+        buffer.enqueue(4, ()).unwrap().copy_from_slice(b"opqr");
+
+        let replacement = PacketBuffer::new(vec![PacketMetadata::EMPTY; 8], vec![0; 32]);
+        assert!(buffer.replace_with(replacement).is_ok());
+        assert_eq!(buffer.dequeue().unwrap().1, b"ghijklmn");
+        assert_eq!(buffer.dequeue().unwrap().1, b"opqr");
+        assert!(buffer.dequeue().is_err());
+    }
+
+    #[test]
+    fn replace_rejects_insufficient_storage_without_dropping_packets() {
+        let mut buffer = buffer();
+        buffer.enqueue(6, ()).unwrap().copy_from_slice(b"abcdef");
+        let replacement = PacketBuffer::new(vec![PacketMetadata::EMPTY; 1], vec![0; 4]);
+
+        assert!(!buffer.can_replace_with(&replacement));
+        assert!(buffer.replace_with(replacement).is_err());
+        assert_eq!(buffer.dequeue().unwrap().1, b"abcdef");
     }
 
     #[test]
