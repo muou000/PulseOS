@@ -1,7 +1,7 @@
 use alloc::sync::Arc;
 use core::{
     net::SocketAddr,
-    sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
 };
 
 use axerrno::{AxError, AxResult, ax_err, ax_err_type};
@@ -64,12 +64,21 @@ impl SocketEndpoints {
     }
 }
 
+/// The shared TCP close policy configured by `SO_LINGER`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TcpLinger {
+    pub enabled: bool,
+    pub timeout_secs: u32,
+}
+
 pub struct TcpSocket {
     state: AtomicU8,
     handle: SocketHandle,
     endpoints: RwLock<SocketEndpoints>,
     nonblock: AtomicBool,
     reuse_addr: AtomicBool,
+    linger_onoff: AtomicBool,
+    linger_secs: AtomicU32,
     // Shared with the listen table so each SYN can copy the current setting.
     listener_nagle: Once<Arc<AtomicBool>>,
     rcv_timeout: AtomicU64,
@@ -93,6 +102,8 @@ impl TcpSocket {
             )),
             nonblock: AtomicBool::new(false),
             reuse_addr: AtomicBool::new(false),
+            linger_onoff: AtomicBool::new(false),
+            linger_secs: AtomicU32::new(0),
             listener_nagle: Once::new(),
             rcv_timeout: AtomicU64::new(0),
             snd_timeout: AtomicU64::new(0),
@@ -114,6 +125,8 @@ impl TcpSocket {
             endpoints: RwLock::new(SocketEndpoints::new(local_addr, peer_addr)),
             nonblock: AtomicBool::new(false),
             reuse_addr: AtomicBool::new(false),
+            linger_onoff: AtomicBool::new(false),
+            linger_secs: AtomicU32::new(0),
             listener_nagle: Once::new(),
             rcv_timeout: AtomicU64::new(0),
             snd_timeout: AtomicU64::new(0),
@@ -182,6 +195,22 @@ impl TcpSocket {
     #[inline]
     pub fn set_reuse_addr(&self, reuse_addr: bool) {
         self.reuse_addr.store(reuse_addr, Ordering::Release);
+    }
+
+    /// Returns the configured `SO_LINGER` mode and timeout in seconds.
+    #[inline]
+    pub fn linger(&self) -> TcpLinger {
+        TcpLinger {
+            enabled: self.linger_onoff.load(Ordering::Acquire),
+            timeout_secs: self.linger_secs.load(Ordering::Acquire),
+        }
+    }
+
+    /// Configures the `SO_LINGER` mode and timeout in seconds.
+    #[inline]
+    pub fn set_linger(&self, onoff: bool, seconds: u32) {
+        self.linger_secs.store(seconds, Ordering::Release);
+        self.linger_onoff.store(onoff, Ordering::Release);
     }
 
     /// Returns the send timeout of this TCP socket.
@@ -454,12 +483,15 @@ impl TcpSocket {
                 debug!("TCP socket accepted a new connection {}", peer_addr);
                 let wait_queues = Arc::new(SocketWaitQueues::new());
                 register_wait_queue(handle, wait_queues.clone());
-                Ok(TcpSocket::new_connected(
+                let child = TcpSocket::new_connected(
                     handle,
                     local_addr,
                     peer_addr,
                     wait_queues,
-                ))
+                );
+                let linger = self.linger();
+                child.set_linger(linger.enabled, linger.timeout_secs);
+                Ok(child)
             }
             Err(e) => Err(e),
         }
@@ -523,13 +555,18 @@ impl TcpSocket {
 
     fn recv_once_raw(handle: SocketHandle, buf: &mut [u8], peek: bool) -> AxResult<usize> {
         let result = SOCKET_SET.with_socket_mut::<tcp::Socket, _, _>(handle, |socket| {
-            if socket.recv_queue() > 0 {
+            if socket.recv_queue() > 0 || socket.is_reset() {
                 let res = if peek {
                     socket.peek_slice(buf)
                 } else {
                     socket.recv_slice(buf)
                 };
-                res.map_err(|_| ax_err_type!(BadState, "socket recv() failed"))
+                res.map_err(|error| match error {
+                    tcp::RecvError::Reset => {
+                        ax_err_type!(ConnectionReset, "socket recv() failed: connection reset")
+                    }
+                    _ => ax_err_type!(BadState, "socket recv() failed"),
+                })
             } else if !socket.is_active() || !socket.may_recv() {
                 Ok(0)
             } else {
@@ -992,10 +1029,21 @@ impl Drop for TcpSocket {
         if self.is_listening() {
             LISTEN_TABLE.unlisten(self.endpoints.read().local.port);
         }
-        SOCKET_SET.close_tcp(self.handle);
+        SOCKET_SET.close_tcp(self.handle, self.linger());
         // A poll registration can outlive the last file reference.
         self.notify_wait_queues(IoEvents::IN | IoEvents::OUT | IoEvents::HUP);
     }
+}
+
+/// Controls how a TCP socket is detached after the last application reference closes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ClosingMode {
+    /// Preserve the historical asynchronous graceful close behavior.
+    Default,
+    /// Gracefully close, then abort when the finite linger deadline expires.
+    Linger(core::time::Duration),
+    /// Abort immediately, retaining the handle long enough to dispatch the RST.
+    Abortive,
 }
 
 /// A TCP connection whose last application reference has been dropped.
@@ -1005,6 +1053,8 @@ pub(super) struct ClosingTcp {
     pub(super) deadline: hal::time::TimeValue,
     state: tcp::State,
     unacked: usize,
+    rearm_on_progress: bool,
+    complete_on_fin_ack: bool,
 }
 
 impl ClosingTcp {
@@ -1012,17 +1062,28 @@ impl ClosingTcp {
         handle: SocketHandle,
         socket: &mut tcp::Socket,
         now: hal::time::TimeValue,
+        mode: ClosingMode,
     ) -> Self {
         let state = socket.state();
         socket.discard_time_wait_buffers();
         // CLOSED with a peer still has a reset to dispatch. Bound that last
         // attempt as well, since the route or device may have disappeared.
-        let timeout = if state == tcp::State::Closed { 1 } else { 60 };
+        let (timeout, rearm_on_progress, complete_on_fin_ack) = match mode {
+            ClosingMode::Default => (
+                core::time::Duration::from_secs(if state == tcp::State::Closed { 1 } else { 60 }),
+                true,
+                false,
+            ),
+            ClosingMode::Linger(timeout) => (timeout, false, true),
+            ClosingMode::Abortive => (core::time::Duration::from_secs(1), false, false),
+        };
         Self {
             handle,
-            deadline: now + core::time::Duration::from_secs(timeout),
+            deadline: now + timeout,
             state,
             unacked: socket.send_queue(),
+            rearm_on_progress,
+            complete_on_fin_ack,
         }
     }
 
@@ -1032,18 +1093,27 @@ impl ClosingTcp {
         socket: &mut tcp::Socket,
         now: hal::time::TimeValue,
     ) -> bool {
-        if socket.remote_endpoint().is_none() {
+        let fin_acknowledged = self.complete_on_fin_ack
+            && socket.send_queue() == 0
+            && matches!(socket.state(), tcp::State::FinWait2 | tcp::State::TimeWait);
+        if socket.remote_endpoint().is_none() || fin_acknowledged {
             return true;
         }
-        if self.state != socket.state() || self.unacked != socket.send_queue() {
+        if self.rearm_on_progress
+            && (self.state != socket.state() || self.unacked != socket.send_queue())
+        {
             // Even a slow reader can keep draining while its ACKs advance.
-            *self = Self::new(self.handle, socket, now);
+            *self = Self::new(self.handle, socket, now, ClosingMode::Default);
         } else if now >= self.deadline {
             if self.state == tcp::State::Closed {
                 return true;
             }
             socket.abort();
-            *self = Self::new(self.handle, socket, now);
+            self.state = tcp::State::Closed;
+            self.unacked = socket.send_queue();
+            self.deadline = now + core::time::Duration::from_secs(1);
+            self.rearm_on_progress = false;
+            self.complete_on_fin_ack = false;
         }
         false
     }
