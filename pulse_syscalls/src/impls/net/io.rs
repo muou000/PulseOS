@@ -2,7 +2,7 @@ use alloc::vec::Vec;
 
 use axerrno::LinuxError;
 use kernel_log::*;
-use process::socket::{Socket, SocketInner};
+use process::socket::{map_socket_io_error, Socket, SocketInner};
 use pulse_user_abi::net::MessageHeader as MsgHdr;
 
 use super::{
@@ -70,7 +70,7 @@ fn send_socket_data(
         return Err(LinuxError::EPIPE);
     }
     match &socket.inner {
-        SocketInner::Tcp(s) => s.send(data).map_err(|e| LinuxError::from(e.canonicalize())),
+        SocketInner::Tcp(s) => s.send(data).map_err(map_socket_io_error),
         SocketInner::Udp(s) => {
             if (flags & (linux_raw_sys::net::MSG_OOB as usize)) != 0 {
                 Err(LinuxError::EOPNOTSUPP)
@@ -78,9 +78,9 @@ fn send_socket_data(
                 Err(LinuxError::EMSGSIZE)
             } else if let Some(daddr) = dest_addr {
                 s.send_to(data, daddr)
-                    .map_err(|e| LinuxError::from(e.canonicalize()))
+                    .map_err(map_socket_io_error)
             } else {
-                s.send(data).map_err(|e| LinuxError::from(e.canonicalize()))
+                s.send(data).map_err(map_socket_io_error)
             }
         }
         SocketInner::Icmp(s) => {
@@ -88,7 +88,7 @@ fn send_socket_data(
                 Err(LinuxError::EOPNOTSUPP)
             } else if let Some(destination) = dest_addr {
                 s.send_to(data, destination)
-                    .map_err(|e| LinuxError::from(e.canonicalize()))
+                    .map_err(map_socket_io_error)
             } else {
                 Err(LinuxError::EDESTADDRREQ)
             }
@@ -134,15 +134,15 @@ fn recv_socket_data(
         SocketInner::Tcp(s) => s
             .recv(buf)
             .map(|n| (n, None))
-            .map_err(|e| LinuxError::from(e.canonicalize())),
+            .map_err(map_socket_io_error),
         SocketInner::Udp(s) => s
             .recv_from(buf)
             .map(|(n, src)| (n, Some(src)))
-            .map_err(|e| LinuxError::from(e.canonicalize())),
+            .map_err(map_socket_io_error),
         SocketInner::Icmp(s) => s
             .recv_from(buf)
             .map(|(n, src)| (n, Some(src)))
-            .map_err(|e| LinuxError::from(e.canonicalize())),
+            .map_err(map_socket_io_error),
         SocketInner::Local(s) => s.read(buf).map(|n| (n, None)),
         SocketInner::Packet(_) => Ok((0, None)),
         SocketInner::Netlink(s) => s.read(buf).map(|n| (n, None)),
