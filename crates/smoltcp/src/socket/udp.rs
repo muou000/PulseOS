@@ -316,17 +316,19 @@ impl<'a> Socket<'a> {
         self.tx_buffer.payload_capacity()
     }
 
-    /// Replace both packet queues before any packet has been queued.
+    /// Replace both packet queues while preserving queued datagrams.
     pub fn replace_buffers(
         &mut self,
         rx_buffer: PacketBuffer<'a>,
         tx_buffer: PacketBuffer<'a>,
     ) -> Result<(), ()> {
-        if !self.rx_buffer.is_empty() || !self.tx_buffer.is_empty() {
+        if !self.rx_buffer.can_replace_with(&rx_buffer)
+            || !self.tx_buffer.can_replace_with(&tx_buffer)
+        {
             return Err(());
         }
-        self.rx_buffer = rx_buffer;
-        self.tx_buffer = tx_buffer;
+        self.rx_buffer.replace_with(rx_buffer)?;
+        self.tx_buffer.replace_with(tx_buffer)?;
         Ok(())
     }
 

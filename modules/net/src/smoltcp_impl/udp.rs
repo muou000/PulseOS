@@ -17,9 +17,25 @@ use spin::RwLock;
 
 use super::{
     SOCKET_SET, SocketPollRegistration, SocketSetWrapper, SocketWaitQueues,
+    UDP_RX_BUF_LEN, UDP_TX_BUF_LEN,
     addr::{UNSPECIFIED_ENDPOINT, from_core_sockaddr, into_core_sockaddr, is_unspecified},
     block_on_socket_io, deadline_from_ticks, register_wait_queue, schedule_poll, socket_deadline,
 };
+
+#[derive(Clone, Copy)]
+struct BufferSizes {
+    recv: Option<usize>,
+    send: Option<usize>,
+}
+
+impl BufferSizes {
+    const fn idle() -> Self {
+        Self {
+            recv: None,
+            send: None,
+        }
+    }
+}
 
 /// A UDP socket that provides POSIX-like APIs.
 pub struct UdpSocket {
@@ -30,6 +46,7 @@ pub struct UdpSocket {
     reuse_addr: AtomicBool,
     rcv_timeout: AtomicU64,
     snd_timeout: AtomicU64,
+    buffer_sizes: Mutex<BufferSizes>,
     pub multicast_groups: Mutex<alloc::vec::Vec<alloc::vec::Vec<u8>>>,
     wait_queues: Arc<SocketWaitQueues>,
 }
@@ -50,6 +67,7 @@ impl UdpSocket {
             reuse_addr: AtomicBool::new(false),
             rcv_timeout: AtomicU64::new(0),
             snd_timeout: AtomicU64::new(0),
+            buffer_sizes: Mutex::new(BufferSizes::idle()),
             multicast_groups: Mutex::new(alloc::vec::Vec::new()),
             wait_queues,
         }
@@ -219,7 +237,7 @@ impl UdpSocket {
             SOCKET_SET.bind_check(local_endpoint.addr, local_endpoint.port, Some(self.handle))?;
         }
 
-        SOCKET_SET.grow_udp_socket(self.handle)?;
+        self.grow_buffers()?;
 
         SOCKET_SET.with_socket_mut::<udp::Socket, _, _>(self.handle, |socket| {
             socket.bind(endpoint).or_else(|e| match e {
@@ -593,6 +611,45 @@ impl UdpSocket {
             Ok((packet, _)) => packet.len(),
             Err(_) => 0,
         })
+    }
+
+    pub fn recv_buffer_capacity(&self) -> usize {
+        SOCKET_SET.with_socket::<udp::Socket, _, _>(self.handle, |socket| {
+            socket.payload_recv_capacity()
+        })
+    }
+
+    pub fn send_buffer_capacity(&self) -> usize {
+        SOCKET_SET.with_socket::<udp::Socket, _, _>(self.handle, |socket| {
+            socket.payload_send_capacity()
+        })
+    }
+
+    pub fn set_recv_buffer_capacity(&self, capacity: usize) -> AxResult {
+        let mut configured = self.buffer_sizes.lock();
+        let send_capacity = self.send_buffer_capacity();
+        SOCKET_SET.resize_udp_socket(self.handle, capacity, send_capacity)?;
+        configured.recv = Some(capacity);
+        Ok(())
+    }
+
+    pub fn set_send_buffer_capacity(&self, capacity: usize) -> AxResult {
+        let mut configured = self.buffer_sizes.lock();
+        let recv_capacity = self.recv_buffer_capacity();
+        SOCKET_SET.resize_udp_socket(self.handle, recv_capacity, capacity)?;
+        configured.send = Some(capacity);
+        Ok(())
+    }
+
+    fn grow_buffers(&self) -> AxResult {
+        let configured = *self.buffer_sizes.lock();
+        let recv_capacity = configured.recv.unwrap_or(UDP_RX_BUF_LEN);
+        let send_capacity = configured.send.unwrap_or(UDP_TX_BUF_LEN);
+        if configured.recv.is_some() || configured.send.is_some() {
+            SOCKET_SET.resize_udp_socket(self.handle, recv_capacity, send_capacity)
+        } else {
+            SOCKET_SET.grow_udp_socket(self.handle)
+        }
     }
 
     /// Returns the wait queue for this socket.
