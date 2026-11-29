@@ -65,6 +65,8 @@ fs = [
 
 # Networking
 net = ["alloc", "paging", "driver/net", "dep:net", "runtime/net"]
+net-tcp-reno = ["net", "net?/tcp-reno"]
+net-tcp-cubic = ["net", "net?/tcp-cubic"]
 
 # Display
 display = [

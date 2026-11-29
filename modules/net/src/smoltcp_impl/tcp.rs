@@ -782,6 +782,30 @@ impl TcpSocket {
         SOCKET_SET.with_socket_mut::<tcp::Socket, _, _>(self.handle, |socket| f(Some(socket)))
     }
 
+    /// Return the live TCP metrics exposed by `TCP_INFO`.
+    pub fn tcp_info(&self) -> tcp::TcpInfo {
+        self.with_socket(|socket| socket.map(|socket| socket.tcp_info()))
+            .expect("TCP socket handle must remain registered")
+    }
+
+    /// Return the current congestion controller name.
+    pub fn congestion_control_name(&self) -> &'static str {
+        self.with_socket(|socket| socket.map(|socket| socket.congestion_control().name()))
+            .expect("TCP socket handle must remain registered")
+    }
+
+    /// Select a congestion controller by its Linux socket option name.
+    pub fn set_congestion_control(&self, name: &str) -> AxResult {
+        let control = tcp::CongestionControl::from_name(name)
+            .ok_or_else(|| ax_err_type!(InvalidInput, "unsupported TCP congestion controller"))?;
+        self.with_socket_mut(|socket| {
+            socket
+                .expect("TCP socket handle must remain registered")
+                .set_congestion_control(control)
+        });
+        Ok(())
+    }
+
     pub fn recv_queue(&self) -> usize {
         self.with_socket(|socket| socket.map(|s| s.recv_queue()).unwrap_or(0))
     }

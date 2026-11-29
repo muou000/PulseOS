@@ -8,7 +8,41 @@ use kernel_log::*;
 use super::get_socket;
 use process::socket::SocketInner;
 
-use crate::impls::utils::{read_user_value, write_user_bytes, write_user_value};
+use crate::impls::utils::{read_user_bytes, read_user_value, write_user_bytes, write_user_value};
+
+const TCP_INFO_LEN: usize = 104;
+
+fn put_tcp_info_u32(bytes: &mut [u8; TCP_INFO_LEN], offset: usize, value: usize) {
+    let value = u32::try_from(value).unwrap_or(u32::MAX);
+    bytes[offset..offset + 4].copy_from_slice(&value.to_ne_bytes());
+}
+
+fn put_tcp_info_u32_raw(bytes: &mut [u8; TCP_INFO_LEN], offset: usize, value: u32) {
+    bytes[offset..offset + 4].copy_from_slice(&value.to_ne_bytes());
+}
+
+fn encode_tcp_info(info: net::TcpInfo) -> [u8; TCP_INFO_LEN] {
+    // This is the Linux 104-byte prefix. Values with no smoltcp source remain
+    // zero, including tcpi_retrans, while the fields below carry live values.
+    let mut bytes = [0u8; TCP_INFO_LEN];
+    bytes[0] = info.state;
+    // tcpi_retransmits is the current RTO backoff count. It is distinct from
+    // tcpi_retrans, which would require a per-segment retransmission counter.
+    bytes[2] = info.retransmits.min(u8::MAX as u32) as u8;
+    put_tcp_info_u32_raw(&mut bytes, 8, info.rto_ms.saturating_mul(1_000));
+    put_tcp_info_u32(&mut bytes, 16, info.snd_mss);
+    put_tcp_info_u32(&mut bytes, 20, info.rcv_mss);
+    put_tcp_info_u32(&mut bytes, 24, info.unacked);
+    // tcpi_retrans is unavailable because smoltcp does not count segments.
+    put_tcp_info_u32_raw(&mut bytes, 68, info.rtt_ms.saturating_mul(1_000));
+    put_tcp_info_u32_raw(&mut bytes, 72, info.rttvar_ms.saturating_mul(1_000));
+    put_tcp_info_u32_raw(&mut bytes, 80, info.snd_cwnd_segments());
+    put_tcp_info_u32(&mut bytes, 84, info.snd_mss);
+    put_tcp_info_u32(&mut bytes, 96, info.recv_space);
+    // smoltcp tracks this as a cumulative retransmitted-segment count.
+    put_tcp_info_u32_raw(&mut bytes, 100, info.total_retrans);
+    bytes
+}
 
 #[derive(Copy, Clone, Default, Debug)]
 #[repr(C)]
@@ -182,6 +216,15 @@ fn read_timeout_timeval(optval: usize, optlen: usize) -> Result<u64, LinuxError>
         .and_then(|nanos| nanos.checked_add((value.tv_usec as u64) * 1_000))
         .ok_or(LinuxError::EINVAL)?;
     Ok(hal::time::nanos_to_ticks(nanos))
+}
+
+fn write_int_sockopt_prefix(optval: usize, optlen: usize, value: i32) -> Result<(), LinuxError> {
+    let requested: u32 = read_user_value(optlen)?;
+    let value_bytes = value.to_ne_bytes();
+    let to_copy = core::cmp::min(requested as usize, value_bytes.len());
+    write_user_bytes(optval, &value_bytes[..to_copy])?;
+    let copied_len = to_copy as u32;
+    write_user_value(optlen, &copied_len)
 }
 
 pub fn sys_getsockopt(
@@ -367,66 +410,78 @@ pub fn sys_getsockopt(
             }
             2 => {
                 // TCP_MAXSEG
-                debug!("sys_getsockopt: level IPPROTO_TCP, optname TCP_MAXSEG (stub success)");
-                let val: i32 = 1460;
-                if let Err(e) = write_user_value(optval, &val) {
-                    return -(e.code() as isize);
-                }
-                let mut len: u32 = match read_user_value(optlen) {
-                    Ok(l) => l,
-                    Err(e) => return -(e.code() as isize),
-                };
-                if len >= 4 {
-                    len = 4;
-                    if let Err(e) = write_user_value(optlen, &len) {
-                        return -(e.code() as isize);
+                let value = match &socket.inner {
+                    SocketInner::Tcp(s) => match i32::try_from(s.tcp_info().snd_mss) {
+                        Ok(value) => value,
+                        Err(_) => return -(LinuxError::EINVAL.code() as isize),
+                    },
+                    SocketInner::Udp(_)
+                    | SocketInner::Icmp(_)
+                    | SocketInner::Local(_)
+                    | SocketInner::Packet(_)
+                    | SocketInner::Netlink(_) => {
+                        return -(LinuxError::EOPNOTSUPP.code() as isize)
                     }
+                };
+                if let Err(error) = write_int_sockopt_prefix(optval, optlen, value) {
+                    return -(error.code() as isize);
                 }
                 return 0;
             }
             11 => {
                 // TCP_INFO
-                debug!("sys_getsockopt: level IPPROTO_TCP, optname TCP_INFO (stub success)");
-                let mut len: u32 = match read_user_value(optlen) {
+                let len: u32 = match read_user_value(optlen) {
                     Ok(l) => l,
                     Err(e) => return -(e.code() as isize),
                 };
-                let to_copy = core::cmp::min(len as usize, 104); // Typical size of tcp_info
-                let buf = [0u8; 104];
-                let res = crate::impls::utils::with_process(|process| {
-                    process::uaccess::write_user_bytes(process, optval, &buf[..to_copy])
-                });
-                if res.is_err() {
-                    return -LinuxError::EFAULT.code() as isize;
+                let info = match &socket.inner {
+                    SocketInner::Tcp(s) => s.tcp_info(),
+                    SocketInner::Udp(_)
+                    | SocketInner::Icmp(_)
+                    | SocketInner::Local(_)
+                    | SocketInner::Packet(_)
+                    | SocketInner::Netlink(_) => {
+                        return -(LinuxError::EOPNOTSUPP.code() as isize)
+                    }
+                };
+                let bytes = encode_tcp_info(info);
+                let to_copy = core::cmp::min(len as usize, TCP_INFO_LEN);
+                if let Err(error) = write_user_bytes(optval, &bytes[..to_copy]) {
+                    return -(error.code() as isize);
                 }
-                len = to_copy as u32;
-                if let Err(e) = write_user_value(optlen, &len) {
-                    return -(e.code() as isize);
+                let copied_len = to_copy as u32;
+                if let Err(error) = write_user_value(optlen, &copied_len) {
+                    return -(error.code() as isize);
                 }
                 return 0;
             }
             13 => {
                 // TCP_CONGESTION
-                debug!("sys_getsockopt: level IPPROTO_TCP, optname TCP_CONGESTION (stub success)");
-                let val = "cubic\0";
-                let mut len: u32 = match read_user_value(optlen) {
+                let name = match &socket.inner {
+                    SocketInner::Tcp(s) => s.congestion_control_name(),
+                    SocketInner::Udp(_)
+                    | SocketInner::Icmp(_)
+                    | SocketInner::Local(_)
+                    | SocketInner::Packet(_)
+                    | SocketInner::Netlink(_) => {
+                        return -(LinuxError::EOPNOTSUPP.code() as isize)
+                    }
+                };
+                let len: u32 = match read_user_value(optlen) {
                     Ok(l) => l,
                     Err(e) => return -(e.code() as isize),
                 };
-                let to_copy = core::cmp::min(len as usize, val.len());
-                let res = crate::impls::utils::with_process(|process| {
-                    process::uaccess::write_user_bytes(
-                        process,
-                        optval,
-                        val.as_bytes()[..to_copy].as_ref(),
-                    )
-                });
-                if res.is_err() {
-                    return -LinuxError::EFAULT.code() as isize;
+                let mut encoded = [0u8; 16];
+                let name_bytes = name.as_bytes();
+                let encoded_len = name_bytes.len() + 1;
+                encoded[..name_bytes.len()].copy_from_slice(name_bytes);
+                let to_copy = core::cmp::min(len as usize, encoded_len);
+                if let Err(error) = write_user_bytes(optval, &encoded[..to_copy]) {
+                    return -(error.code() as isize);
                 }
-                len = to_copy as u32;
-                if let Err(e) = write_user_value(optlen, &len) {
-                    return -(e.code() as isize);
+                let copied_len = to_copy as u32;
+                if let Err(error) = write_user_value(optlen, &copied_len) {
+                    return -(error.code() as isize);
                 }
                 return 0;
             }
@@ -673,6 +728,41 @@ pub fn sys_setsockopt(
                     Ok(v) => v,
                     Err(e) => return -(e.code() as isize),
                 };
+                return 0;
+            }
+            13 => {
+                // TCP_CONGESTION
+                if optlen == 0 {
+                    return -(LinuxError::EINVAL.code() as isize);
+                }
+                let read_len = core::cmp::min(optlen, 32);
+                let mut encoded = [0u8; 32];
+                if let Err(error) = read_user_bytes(optval, &mut encoded[..read_len]) {
+                    return -(error.code() as isize);
+                }
+                let name_len = encoded[..read_len]
+                    .iter()
+                    .position(|&byte| byte == 0)
+                    .unwrap_or(read_len);
+                let name = match core::str::from_utf8(&encoded[..name_len]) {
+                    Ok(name) if !name.is_empty() => name,
+                    _ => return -(LinuxError::EINVAL.code() as isize),
+                };
+                match &socket.inner {
+                    SocketInner::Tcp(s) => match s.set_congestion_control(name) {
+                        Ok(()) => {}
+                        Err(error) => {
+                            return -(LinuxError::from(error.canonicalize()).code() as isize)
+                        }
+                    },
+                    SocketInner::Udp(_)
+                    | SocketInner::Icmp(_)
+                    | SocketInner::Local(_)
+                    | SocketInner::Packet(_)
+                    | SocketInner::Netlink(_) => {
+                        return -(LinuxError::EOPNOTSUPP.code() as isize)
+                    }
+                }
                 return 0;
             }
             _ => {}
