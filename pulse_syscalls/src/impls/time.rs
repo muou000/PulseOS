@@ -51,8 +51,13 @@ fn clock_now(clockid: i32) -> Result<Duration, LinuxError> {
         ClockSource::ThreadCpu => {
             let thread = process::current_thread().map_err(LinuxError::from)?;
             let now_ns = hal::time::monotonic_time_nanos() as u64;
-            let (utime_ns, stime_ns) = thread.snapshot_cpu_time_ns(now_ns);
-            Ok(Duration::from_nanos(utime_ns.saturating_add(stime_ns)))
+            Ok(Duration::from_nanos(thread.on_cpu_time_ns(now_ns)))
+        }
+        ClockSource::ThreadCpuTarget(tid) => {
+            let process = process::current_process().map_err(LinuxError::from)?;
+            let thread = process::thread_by_tid(&process, tid).ok_or(LinuxError::EINVAL)?;
+            let now_ns = hal::time::monotonic_time_nanos() as u64;
+            Ok(Duration::from_nanos(thread.on_cpu_time_ns(now_ns)))
         }
     }
 }
@@ -242,8 +247,18 @@ pub fn sys_clock_nanosleep(clockid: i32, flags: usize, req: usize, rem: usize) -
 }
 
 pub fn sys_clock_getres(clockid: i32, res: usize) -> isize {
-    if parse_clock(clockid).is_err() {
-        return -LinuxError::EINVAL.code() as isize;
+    match parse_clock(clockid) {
+        Ok(ClockSource::ThreadCpuTarget(tid)) => {
+            let process = match process::current_process() {
+                Ok(process) => process,
+                Err(error) => return -error.code() as isize,
+            };
+            if process::thread_by_tid(&process, tid).is_none() {
+                return -LinuxError::EINVAL.code() as isize;
+            }
+        }
+        Ok(_) => {}
+        Err(_) => return -LinuxError::EINVAL.code() as isize,
     }
 
     if res == 0 {
